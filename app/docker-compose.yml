@@ -1,0 +1,263 @@
+services:
+  # MongoDB service
+  mongo-db:
+    image: mongo:4.4
+    container_name: mongo-db
+    hostname: mongo-db
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+    command: --nojournal
+    networks:
+      - fiware-net
+  # MQTT Broker
+  mosquitto:
+    image: eclipse-mosquitto:2
+    hostname: mosquitto
+    container_name: mosquitto
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf
+      - mosquitto-data:/mosquitto/data
+      - mosquitto-log:/mosquitto/log
+    networks:
+      - fiware-net
+  # Orion-LD service
+  orion-ld:
+    image: fiware/orion-ld:latest
+    container_name: fiware_orion-ld
+    restart: unless-stopped
+    depends_on:
+      - mongo-db
+    command: -dbhost mongo-db -logLevel DEBUG
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:1026/version"]
+      interval: 1m
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    networks:
+      - fiware-net
+  # IoT Agent
+  iot-agent:
+    image: fiware/iotagent-json:latest
+    hostname: iot-agent
+    container_name: fiware_iot-agent
+    restart: unless-stopped
+    depends_on:
+      mongo-db:
+        condition: service_started
+      orion-ld:
+        condition: service_healthy
+      mosquitto:
+        condition: service_started
+    ports:
+      - "4041:4041"
+      - "7896:7896"
+    environment:
+      - IOTA_CB_HOST=orion-ld
+      - IOTA_CB_PORT=1026
+      - IOTA_CB_NGSI_VERSION=ld
+      - IOTA_JSON_LD_CONTEXT=https://smart-data-models.github.io/data-models/context.jsonld
+      - IOTA_NORTH_PORT=4041
+      - IOTA_REGISTRY_TYPE=mongodb
+      - IOTA_MONGO_URI=mongodb://mongo-db:27017/iotagentjson
+      - IOTA_HTTP_PORT=7896
+      - IOTA_MQTT_HOST=mosquitto
+      - IOTA_MQTT_PORT=1883
+      - IOTA_PROVIDER_URL=http://iot-agent:4041
+      - IOTA_DEFAULT_RESOURCE=/iot/json
+      - IOTA_DEFAULT_TRANSPORT=MQTT
+      - IOTA_LOG_LEVEL=DEBUG
+    networks:
+      - fiware-net
+  # Driver downloader service
+  driver-downloader:
+    image: alpine:latest
+    container_name: driver-downloader
+    command: >
+      sh -c "if [ ! -f /drivers/postgresql.jar ]; then
+        echo 'Baixando driver PostgreSQL JDBC...';
+        wget -O /drivers/postgresql.jar https://jdbc.postgresql.org/download/postgresql-42.7.2.jar;
+      else
+        echo 'Driver already exists, skipping download.';
+      fi"
+    volumes:
+      - draco-drivers:/drivers
+    networks:
+      - fiware-net
+  # PostgreSQL service
+  postgres:
+    image: postgres:15-alpine
+    container_name: postgres-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: draco_user
+      POSTGRES_PASSWORD: draco_password
+      POSTGRES_DB: fiware_data
+    ports:
+      - "5432:5432"
+    volumes:
+      - "pgdata:/var/lib/postgresql/data"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U draco_user -d fiware_data"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - fiware-net
+  # Draco service
+  draco:
+    image: ging/fiware-draco:latest
+    container_name: fiware_draco
+    restart: unless-stopped
+    environment:
+      - NIFI_WEB_HTTP_PORT=9090
+    ports:
+      - "9090:9090"
+      - "5050:5050"
+    volumes:
+      - draco-drivers:/opt/nifi/nifi-current/drivers
+      - draco-conf:/opt/nifi/nifi-current/conf
+      - draco-state:/opt/nifi/nifi-current/state
+      - draco-database:/opt/nifi/nifi-current/database_repository
+    depends_on:
+      driver-downloader:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    networks:
+      - fiware-net
+  # Grafana
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=hello_admin
+      - GF_SECURITY_ADMIN_PASSWORD=hello_admin
+    volumes:
+      - grafana-data:/var/lib/grafana
+    networks:
+      - fiware-net
+  # Keyrock database (mysql)
+  mysql-db:
+    image: mysql:5.7
+    container_name: db-mysql
+    hostname: mysql-db
+    restart: unless-stopped
+    environment:
+      - MYSQL_ROOT_PASSWORD=idm_root_password
+      - MYSQL_ROOT_HOST=%
+    volumes:
+      - mysql-data:/var/lib/mysql
+    networks:
+      - fiware-net
+  # Keyrock
+  keyrock:
+    image: quay.io/fiware/idm:latest
+    container_name: fiware-keyrock
+    hostname: keyrock
+    restart: unless-stopped
+    depends_on:
+      - mysql-db
+    ports:
+      - "3005:3005"
+    environment:
+      - IDM_DB_HOST=mysql-db
+      - IDM_DB_USER=root
+      - IDM_DB_PASS=idm_root_password
+      - IDM_HOST=http://localhost:3005
+      - IDM_PORT=3005
+      - IDM_HTTPS_ENABLED=false
+      - IDM_ADMIN_USER=admin
+      - IDM_ADMIN_EMAIL=admin@test.com
+      - IDM_ADMIN_PASS=change-me-1234
+    networks:
+      - fiware-net
+  # Wilma
+  wilma:
+    image: fiware/pep-proxy:latest
+    container_name: fiware-wilma
+    hostname: wilma
+    restart: unless-stopped
+    depends_on:
+      - keyrock
+      - orion-ld
+    ports:
+      - "1026:1027"
+    environment:
+      - PEP_PROXY_APP_HOST=orion-ld
+      - PEP_PROXY_APP_PORT=1026
+      - PEP_PROXY_PORT=1027
+      - PEP_PROXY_IDM_HOST=keyrock
+      - PEP_PROXY_IDM_PORT=3005
+      - PEP_PROXY_HTTPS_ENABLED=false
+      - PEP_PROXY_IDM_SSL_ENABLED=false
+      - PEP_PROXY_AUTH_ENABLED=false
+      - PEP_PROXY_PDP=idm
+      - PEP_PROXY_APP_ID=a9d3266f-ea83-45ac-9420-5c61ac65bc09
+      - PEP_PROXY_USERNAME=pep_proxy_faa662d9-1836-4321-b82d-f84f172d0d2c
+      - PEP_PASSWORD=pep_proxy_de6456a2-39d6-42e5-b740-f20947001eff
+      - PEP_PROXY_MAGIC_KEY=1234
+    networks:
+      - fiware-net
+  # LLM stuff
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    networks:
+      - fiware-net
+  ai-agent:
+    build: ./ai-agent
+    container_name: ai-agent
+    restart: unless-stopped
+    depends_on:
+      orion-ld:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    environment:
+      - ORION_URL=http://orion-ld:1026
+      - LLM_BASE_URL=http://ollama:11434/v1
+      - LLM_API_KEY=ollama
+      - LLM_MODEL=qwen2.5:3b
+      - DEFAULT_CAPACITY_M3=100
+      - NGSILD_TENANT=openiot
+    ports:
+      - "8000:8000"
+    networks:
+      - fiware-net
+
+volumes:
+  ollama-data:
+  mongo-data:
+  draco-drivers:
+  pgdata:
+  grafana-data:
+  mosquitto-data:
+  mosquitto-log:
+  mysql-data:
+  draco-conf:
+  draco-state:
+  draco-database:
+ 
+networks:
+  fiware-net:
+    driver: bridge
